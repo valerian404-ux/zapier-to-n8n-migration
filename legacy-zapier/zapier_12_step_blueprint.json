@@ -1,0 +1,227 @@
+{
+  "schema_version": "1.0.0",
+  "blueprint_type": "legacy_zapier_audit",
+  "zap_id": "zap_revops_12step_agency_legacy",
+  "name": "Stripe Checkout & Typeform -> HubSpot CRM -> Airtable Ops -> Slack (12-Step Legacy Zap)",
+  "description": "Audit blueprint of a typical bloated 12-step agency RevOps Zapier workflow before migrating to self-hosted n8n. Documents per-step task burn, brittle failure modes, and monthly Zapier tier cost inflation.",
+  "trigger_sources": [
+    "Stripe Checkout (checkout.session.completed)",
+    "Typeform Intake Form (form_response)"
+  ],
+  "total_steps": 12,
+  "total_tasks_per_run": 12,
+  "cost_analysis": {
+    "monthly_runs": 5000,
+    "tasks_per_run": 12,
+    "monthly_tasks": 60000,
+    "zapier_required_plan": "Zapier Team / Professional (100,000 tasks/mo tier — 60,000 tasks/mo exceeds the 50,000-task ceiling)",
+    "estimated_zapier_monthly_usd": 449,
+    "estimated_zapier_annual_usd": 5388,
+    "migrated_n8n_monthly_executions": 5000,
+    "migrated_n8n_self_hosted_monthly_usd": 25,
+    "estimated_monthly_savings_usd": 424,
+    "estimated_annual_savings_usd": 5088,
+    "task_reduction_ratio": "12:1",
+    "task_reduction_percent": 91.67
+  },
+  "brittle_failure_modes": [
+    {
+      "id": "null_field_crash",
+      "severity": "high",
+      "affected_steps": [2, 3, 4, 5],
+      "symptom": "Zap halts mid-execution when optional fields (e.g., company = null, phone = null) or formatted currency strings (\"$3,450.00\") hit Formatter steps.",
+      "business_impact": "Lost revenue records, partial task burn (3–5 tasks already billed before crash), and manual replay toil."
+    },
+    {
+      "id": "duplicate_deals_on_retry",
+      "severity": "critical",
+      "affected_steps": [7, 8, 9, 10],
+      "symptom": "Webhook retries from Stripe/Typeform or manual Zap History replays re-execute Step 8 (Create Deal) with no idempotency key.",
+      "business_impact": "Duplicate HubSpot deals, double-counted ARR pipeline metrics, and duplicate Slack sales notifications."
+    },
+    {
+      "id": "silent_429_rate_limit_drops",
+      "severity": "high",
+      "affected_steps": [7, 8, 9, 10],
+      "symptom": "Burst traffic triggers HubSpot (100 req/10s) or Airtable (5 req/s) HTTP 429 rate-limit errors. Zapier either drops the task or halts without structured backoff/quarantine.",
+      "business_impact": "Silent data drift between Stripe payments, HubSpot deals, and Airtable fulfillment logs."
+    },
+    {
+      "id": "unstructured_validation_and_alerting",
+      "severity": "medium",
+      "affected_steps": [6, 12],
+      "symptom": "Filter silently stops execution on missing email without returning a 422 webhook status or routing to a structured quarantine payload; Step 12 sends noisy plain-text emails with no 1-click execution link.",
+      "business_impact": "Ops teams miss broken client leads until end-of-month reconciliation."
+    }
+  ],
+  "steps": [
+    {
+      "step_number": 1,
+      "id": "step_01_webhook_intake",
+      "app": "Webhooks by Zapier (Stripe Checkout & Typeform)",
+      "action": "Catch Hook / Multi-Source Intake Router",
+      "title": "Receive Stripe Checkout or Typeform Order Payload",
+      "tasks_per_run": 1,
+      "inputs": ["raw_webhook_payload"],
+      "failure_modes": [
+        "No payload schema validation at edge",
+        "No synchronous HTTP 200/422 response control for caller"
+      ],
+      "replaced_by_n8n_node": "Webhook Trigger (RevOps Order Sync)"
+    },
+    {
+      "step_number": 2,
+      "id": "step_02_formatter_email",
+      "app": "Formatter by Zapier",
+      "action": "Text -> Trim Whitespace & Lowercase",
+      "title": "Normalize Customer Email",
+      "tasks_per_run": 1,
+      "inputs": ["email"],
+      "failure_modes": [
+        "Burns 1 full billable task just for string.trim().toLowerCase()",
+        "Does not validate RFC email format before downstream CRM calls"
+      ],
+      "replaced_by_n8n_node": "Normalize, Validate & Idempotency Key"
+    },
+    {
+      "step_number": 3,
+      "id": "step_03_formatter_phone",
+      "app": "Formatter by Zapier",
+      "action": "Numbers -> Format Phone Number",
+      "title": "Normalize Customer Phone to E.164",
+      "tasks_per_run": 1,
+      "inputs": ["phone"],
+      "failure_modes": [
+        "Throws error or outputs malformed text on null or international extensions",
+        "Burns 1 billable task per run"
+      ],
+      "replaced_by_n8n_node": "Normalize, Validate & Idempotency Key"
+    },
+    {
+      "step_number": 4,
+      "id": "step_04_formatter_currency",
+      "app": "Formatter by Zapier",
+      "action": "Numbers -> Format Currency",
+      "title": "Strip Currency Symbols & Commas from Deal Amount",
+      "tasks_per_run": 1,
+      "inputs": ["amount", "currency"],
+      "failure_modes": [
+        "Crashes on currency strings like \"$3,450.00\" or null amounts",
+        "Burns 1 billable task per run"
+      ],
+      "replaced_by_n8n_node": "Normalize, Validate & Idempotency Key"
+    },
+    {
+      "step_number": 5,
+      "id": "step_05_formatter_line_items",
+      "app": "Formatter by Zapier",
+      "action": "Utilities -> Line-Itemizer (Create/Append/Prepend)",
+      "title": "Split & Normalize Order Line Items & Company Name",
+      "tasks_per_run": 1,
+      "inputs": ["line_items", "company"],
+      "failure_modes": [
+        "Null crash when company is null or line_items is empty/mixed format",
+        "Burns 1 billable task per run"
+      ],
+      "replaced_by_n8n_node": "Normalize, Validate & Idempotency Key"
+    },
+    {
+      "step_number": 6,
+      "id": "step_06_filter_gate",
+      "app": "Filter by Zapier",
+      "action": "Only Continue If...",
+      "title": "Filter Valid Paid Orders",
+      "tasks_per_run": 1,
+      "inputs": ["normalized_email", "order_id", "amount"],
+      "failure_modes": [
+        "Silently stops Zap without quarantining bad payloads or alerting Ops",
+        "Cannot return HTTP 422 to upstream webhook sender"
+      ],
+      "replaced_by_n8n_node": "Is Payload Valid?"
+    },
+    {
+      "step_number": 7,
+      "id": "step_07_hubspot_contact",
+      "app": "HubSpot",
+      "action": "Find or Create Contact",
+      "title": "Search/Create HubSpot Contact by Email",
+      "tasks_per_run": 1,
+      "inputs": ["normalized_email", "full_name", "phone", "company"],
+      "failure_modes": [
+        "Silent 429 rate-limit drop under webhook bursts",
+        "Null company overwrites or fails strict CRM property mapping"
+      ],
+      "replaced_by_n8n_node": "HubSpot Contact & Deal Upsert (Retry-Protected)"
+    },
+    {
+      "step_number": 8,
+      "id": "step_08_hubspot_deal",
+      "app": "HubSpot",
+      "action": "Create Deal",
+      "title": "Create HubSpot Deal",
+      "tasks_per_run": 1,
+      "inputs": ["deal_name", "amount", "currency", "contact_id"],
+      "failure_modes": [
+        "Creates duplicate deals on every Stripe/Typeform webhook retry (no idempotency key)",
+        "Fails on HTTP 429 without exponential backoff"
+      ],
+      "replaced_by_n8n_node": "HubSpot Contact & Deal Upsert (Retry-Protected)"
+    },
+    {
+      "step_number": 9,
+      "id": "step_09_hubspot_line_items",
+      "app": "HubSpot",
+      "action": "Create Line Item & Associate to Deal",
+      "title": "Attach Order Line Items to HubSpot Deal",
+      "tasks_per_run": 1,
+      "inputs": ["deal_id", "line_items"],
+      "failure_modes": [
+        "Partial write: if Step 9 fails on 429, Step 8 Deal remains orphaned without line items",
+        "No atomic upsert or idempotency header"
+      ],
+      "replaced_by_n8n_node": "HubSpot Contact & Deal Upsert (Retry-Protected)"
+    },
+    {
+      "step_number": 10,
+      "id": "step_10_airtable_ops_log",
+      "app": "Airtable",
+      "action": "Create Record",
+      "title": "Log Synced Order to Airtable Ops Base",
+      "tasks_per_run": 1,
+      "inputs": ["order_id", "deal_id", "normalized_email", "amount"],
+      "failure_modes": [
+        "Airtable 5 req/sec limit causes silent 429 drops during campaign spikes",
+        "Duplicate rows created on Zap replay"
+      ],
+      "replaced_by_n8n_node": "Airtable Ops Sync (Retry-Protected)"
+    },
+    {
+      "step_number": 11,
+      "id": "step_11_slack_sales_alert",
+      "app": "Slack",
+      "action": "Send Channel Message",
+      "title": "Post New Deal Alert to #revops-sales-alerts",
+      "tasks_per_run": 1,
+      "inputs": ["deal_name", "amount", "company", "normalized_email"],
+      "failure_modes": [
+        "Fires duplicate Slack notifications on webhook retries",
+        "Plain unformatted message lacks idempotency trace ID"
+      ],
+      "replaced_by_n8n_node": "Slack Revenue Alert"
+    },
+    {
+      "step_number": 12,
+      "id": "step_12_error_email",
+      "app": "Email by Zapier",
+      "action": "Send Outbound Email",
+      "title": "Send Manual Error / Audit Confirmation Email",
+      "tasks_per_run": 1,
+      "inputs": ["ops_email", "order_id", "status"],
+      "failure_modes": [
+        "Does not catch upstream step crashes (only runs if Zap reaches Step 12)",
+        "Lacks 1-click execution URL, failed node name, and structured Slack Block Kit routing"
+      ],
+      "replaced_by_n8n_node": "02_global_error_handler.json (Global Error Workflow)"
+    }
+  ]
+}

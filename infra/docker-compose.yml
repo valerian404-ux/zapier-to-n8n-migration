@@ -1,0 +1,164 @@
+# Production-Grade Self-Hosted n8n Stack (Queue Mode)
+# Target Hardware: $20-$40/mo VPS (e.g., Hetzner CPX31 / DigitalOcean 4 vCPU, 8 GB RAM)
+# Architecture: Caddy (Auto-HTTPS) -> n8n-main -> Redis (BullMQ) -> n8n-worker -> PostgreSQL 16
+#
+# Usage:
+#   cp .env.example .env   # Fill in all required secrets
+#   docker compose up -d
+#   docker compose ps
+
+x-n8n-shared: &n8n-shared
+  image: docker.n8n.io/n8nio/n8n:latest
+  restart: unless-stopped
+  environment:
+    # Database (PostgreSQL 16)
+    DB_TYPE: postgresdb
+    DB_POSTGRESDB_HOST: postgres
+    DB_POSTGRESDB_PORT: 5432
+    DB_POSTGRESDB_DATABASE: ${POSTGRES_DB:?POSTGRES_DB is required}
+    DB_POSTGRESDB_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
+    DB_POSTGRESDB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+
+    # Queue Mode (Redis / BullMQ)
+    EXECUTIONS_MODE: queue
+    QUEUE_BULL_REDIS_HOST: redis
+    QUEUE_BULL_REDIS_PORT: 6379
+    QUEUE_BULL_REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+    QUEUE_HEALTH_CHECK_ACTIVE: "true"
+
+    # Security & Encryption
+    N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?N8N_ENCRYPTION_KEY is required}
+    N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS: "true"
+
+    # Host, Protocol & Webhooks
+    N8N_HOST: ${N8N_DOMAIN:?N8N_DOMAIN is required}
+    N8N_PORT: 5678
+    N8N_PROTOCOL: https
+    N8N_PROXY_HOPS: 1
+    WEBHOOK_URL: https://${N8N_DOMAIN:?N8N_DOMAIN is required}/
+
+    # Timezone
+    GENERIC_TIMEZONE: ${GENERIC_TIMEZONE:-UTC}
+    TZ: ${GENERIC_TIMEZONE:-UTC}
+
+    # Execution Data Pruning (prevents Postgres disk exhaustion)
+    EXECUTIONS_DATA_PRUNE: "true"
+    EXECUTIONS_DATA_MAX_AGE: ${EXECUTIONS_DATA_MAX_AGE:-168}
+    EXECUTIONS_DATA_PRUNE_MAX_COUNT: ${EXECUTIONS_DATA_PRUNE_MAX_COUNT:-10000}
+    EXECUTIONS_DATA_SAVE_ON_ERROR: all
+    EXECUTIONS_DATA_SAVE_ON_SUCCESS: all
+    EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS: "true"
+
+    # Privacy & Telemetry
+    N8N_DIAGNOSTICS_ENABLED: "false"
+    N8N_PERSONALIZATION_ENABLED: "false"
+
+    # Optional Alerting Hook (referenced by Global Error Handler workflow)
+    SLACK_ALERT_WEBHOOK_URL: ${SLACK_ALERT_WEBHOOK_URL:-}
+  volumes:
+    - n8n_data:/home/node/.n8n
+  networks:
+    - n8n_internal
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is required}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h localhost -U ${POSTGRES_USER:?POSTGRES_USER is required} -d ${POSTGRES_DB:?POSTGRES_DB is required}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - n8n_internal
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --requirepass
+      - ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a ${REDIS_PASSWORD:?REDIS_PASSWORD is required} ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      - n8n_internal
+
+  n8n-main:
+    <<: *n8n-shared
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:5678/healthz || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  n8n-worker:
+    <<: *n8n-shared
+    # Entrypoint runs `n8n` automatically -> `n8n worker --concurrency=10`
+    command: worker --concurrency=${N8N_WORKER_CONCURRENCY:-10}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      n8n-main:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:5678/healthz || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      N8N_DOMAIN: ${N8N_DOMAIN:?N8N_DOMAIN is required}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      n8n-main:
+        condition: service_healthy
+    networks:
+      - n8n_internal
+
+volumes:
+  postgres_data:
+  redis_data:
+  n8n_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  n8n_internal:
+    driver: bridge

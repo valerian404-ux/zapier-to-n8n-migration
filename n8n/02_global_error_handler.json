@@ -1,0 +1,108 @@
+{
+  "name": "02 - Global Error Handler (Slack Block Kit Ops Alert)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Setup: Global Error Handler\n\n**Replaces:** Zapier Step 12 (unreliable fallback email) & silent Zap History halts.\n\n**How to Attach:**\n1. Import and activate this workflow in n8n.\n2. Set `SLACK_OPS_ALERT_WEBHOOK_URL` (and optionally `N8N_PUBLIC_URL`) in `infra/.env`.\n3. Open `01 - Migrated Revenue Ops Pipeline` -> **Settings** -> **Error Workflow** -> select **02 - Global Error Handler (Slack Block Kit Ops Alert)**.\n\nEvery unhandled failure across production workflows now posts a structured Slack Block Kit alert with a 1-click Execution URL.",
+        "height": 240,
+        "width": 540,
+        "color": 3
+      },
+      "id": "sticky-err-setup",
+      "name": "Sticky Note - Error Handler Setup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [-220, -260]
+    },
+    {
+      "parameters": {},
+      "id": "node-err-01-trigger",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [-180, 80]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const payload = $input.item.json || {};\nconst workflow = payload.workflow || {};\nconst execution = payload.execution || {};\nconst err = execution.error || {};\n\nconst workflowName = workflow.name || 'Unknown Workflow';\nconst workflowId = workflow.id || 'unknown';\nconst executionId = execution.id || 'unknown';\nconst failedNode = execution.lastNodeExecuted || err.node?.name || 'Unknown Node';\nconst errorMessage = err.message || err.description || 'Unhandled workflow execution error';\nconst utcTimestamp = new Date().toISOString();\n\nconst baseUrl = ($env.N8N_PUBLIC_URL || 'https://n8n.example.com').replace(/\\/$/, '');\nconst executionUrl = execution.url || `${baseUrl}/workflow/${workflowId}/executions/${executionId}`;\n\nconst slackBlockKitPayload = {\n  text: `[n8n Error] ${workflowName} failed at ${failedNode}: ${errorMessage}`,\n  blocks: [\n    {\n      type: 'header',\n      text: {\n        type: 'plain_text',\n        text: 'n8n Production Workflow Failure'\n      }\n    },\n    {\n      type: 'section',\n      fields: [\n        {\n          type: 'mrkdwn',\n          text: `*Workflow:*\\n${workflowName}`\n        },\n        {\n          type: 'mrkdwn',\n          text: `*Failed Node:*\\n${failedNode}`\n        },\n        {\n          type: 'mrkdwn',\n          text: `*UTC Timestamp:*\\n${utcTimestamp}`\n        },\n        {\n          type: 'mrkdwn',\n          text: `*Execution ID:*\\n\\`${executionId}\\``\n        }\n      ]\n    },\n    {\n      type: 'section',\n      text: {\n        type: 'mrkdwn',\n        text: `*Error Message:*\\n\\`\\`\\`${String(errorMessage).slice(0, 1200)}\\`\\`\\``\n      }\n    },\n    {\n      type: 'actions',\n      elements: [\n        {\n          type: 'button',\n          text: {\n            type: 'plain_text',\n            text: 'Open Failed Execution'\n          },\n          style: 'danger',\n          url: executionUrl\n        }\n      ]\n    }\n  ]\n};\n\nreturn {\n  json: {\n    workflow_name: workflowName,\n    workflow_id: workflowId,\n    execution_id: executionId,\n    failed_node: failedNode,\n    error_message: errorMessage,\n    utc_timestamp: utcTimestamp,\n    execution_url: executionUrl,\n    slack_payload: slackBlockKitPayload\n  }\n};"
+      },
+      "id": "node-err-02-format-slack",
+      "name": "Format Slack Block Kit Alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [80, 80]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SLACK_OPS_ALERT_WEBHOOK_URL || 'https://hooks.slack.com/services/CONFIGURE/IN/ENV' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json.slack_payload }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "node-err-03-slack-webhook",
+      "name": "Send Slack Ops Alert (Retry-Protected)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [360, 80],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Format Slack Block Kit Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Slack Block Kit Alert": {
+      "main": [
+        [
+          {
+            "node": "Send Slack Ops Alert (Retry-Protected)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "versionId": "a1b2c3d4-0200-4000-8000-000000000002",
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "tags": [
+    {
+      "name": "zapier-migration"
+    },
+    {
+      "name": "error-handling"
+    }
+  ]
+}

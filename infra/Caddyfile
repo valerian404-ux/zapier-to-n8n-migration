@@ -1,0 +1,35 @@
+# Caddy 2 Reverse Proxy for Self-Hosted n8n
+# Automatic Let's Encrypt HTTPS, HTTP/3, Security Headers, and WebSocket / SSE support.
+
+{$N8N_DOMAIN} {
+	# Compress JSON/HTML responses where appropriate
+	encode zstd gzip
+
+	# Security headers
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+
+	# Reverse proxy to n8n-main (Caddy 2 natively upgrades WebSocket connections)
+	reverse_proxy n8n-main:5678 {
+		# Disable response buffering so n8n UI push events (WebSockets / SSE) stream immediately
+		flush_interval -1
+
+		header_up Host {upstream_hostport}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-Host {host}
+	}
+
+	# Structured access logs for production observability
+	log {
+		output stdout
+		format json
+	}
+}

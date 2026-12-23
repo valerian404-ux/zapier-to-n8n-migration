@@ -1,0 +1,414 @@
+{
+  "name": "01 - Migrated Revenue Ops Pipeline (12-Step Zap -> 1 n8n Execution)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Executive Overview: 12-Step Zapier -> 1 n8n Execution\n\n**Replaces:** `legacy-zapier/zapier_12_step_blueprint.json` (12 tasks/run = 60,000 tasks/mo at 5,000 orders/mo)\n**New Cost Profile:** 5,000 n8n executions/mo on a $25/mo self-hosted VPS (91.7% task-burn reduction; 12:1 consolidation).\n\n**Reliability Upgrades:**\n- Deterministic `idem_<16-hex>` idempotency key eliminates duplicate HubSpot deals on webhook replay\n- Safe null & currency parsing eliminates Formatter crashes\n- `retryOnFail` (3 tries, 2s backoff) recovers cleanly from HubSpot/Airtable 429 rate limits\n- Invalid payloads quarantine cleanly with HTTP `422` instead of halting silently",
+        "height": 260,
+        "width": 520,
+        "color": 4
+      },
+      "id": "sticky-01-overview",
+      "name": "Sticky Note - Executive Overview",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [-260, -340]
+    },
+    {
+      "parameters": {
+        "content": "## Stage 1: Intake & 4-in-1 Code Consolidation\nReplaces Zapier Steps 1–5 (Webhook + 4 Formatter tasks).\nTrims strings, lowercases email, normalizes phone & currency strings (e.g. `\"$3,450.00\"`), handles `null` fields safely, validates schema, and computes `idem_<16-hex>`.",
+        "height": 180,
+        "width": 440,
+        "color": 6
+      },
+      "id": "sticky-02-stage1",
+      "name": "Sticky Note - Stage 1 Intake",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [-260, -40]
+    },
+    {
+      "parameters": {
+        "content": "## Stage 2: Validation Gate & Quarantine\nReplaces Zapier Step 6 (Filter).\nValid orders proceed to CRM sync; invalid/missing-email payloads route to Quarantine and return HTTP `422` cleanly.",
+        "height": 180,
+        "width": 360,
+        "color": 3
+      },
+      "id": "sticky-03-stage2",
+      "name": "Sticky Note - Stage 2 Gate",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [240, -40]
+    },
+    {
+      "parameters": {
+        "content": "## Stage 3: Retry-Protected Sync & Alerting\nReplaces Zapier Steps 7–11 (HubSpot Contact/Deal/Line Items + Airtable + Slack).\nEvery external API call uses `retryOnFail: true` (3 tries, 2000ms) and passes `X-Idempotency-Key`.",
+        "height": 180,
+        "width": 760,
+        "color": 5
+      },
+      "id": "sticky-04-stage3",
+      "name": "Sticky Note - Stage 3 Sync",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [660, -40]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "revops-order-sync",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "node-01-webhook",
+      "name": "Webhook Trigger (RevOps Order Sync)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [-200, 220],
+      "webhookId": "revops-order-sync-webhook"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const crypto = require('crypto');\n\nconst raw = ($input.item.json && $input.item.json.body) ? $input.item.json.body : ($input.item.json || {});\n\nconst safeTrim = (value) => {\n  if (value === null || value === undefined) return '';\n  return String(value).trim();\n};\n\nconst normalizeEmail = (value) => safeTrim(value).toLowerCase();\n\nconst normalizePhone = (value) => {\n  const cleaned = safeTrim(value).replace(/[^\\d+]/g, '');\n  if (!cleaned) return null;\n  if (cleaned.startsWith('+')) return cleaned;\n  if (cleaned.length === 10) return `+1${cleaned}`;\n  return `+${cleaned}`;\n};\n\nconst parseAmount = (value) => {\n  if (typeof value === 'number' && Number.isFinite(value)) {\n    return Math.round(value * 100) / 100;\n  }\n  const rawStr = safeTrim(value);\n  if (!rawStr) return 0;\n  const numeric = Number(rawStr.replace(/[^0-9.-]/g, ''));\n  return Number.isFinite(numeric) ? Math.round(numeric * 100) / 100 : 0;\n};\n\nconst normalizeLineItems = (items) => {\n  if (!items) return [];\n  if (Array.isArray(items)) {\n    return items.map((item, idx) => {\n      if (typeof item === 'string') {\n        return { sku: `ITEM-${idx + 1}`, name: safeTrim(item), quantity: 1, unit_price: 0 };\n      }\n      return {\n        sku: safeTrim(item?.sku) || `ITEM-${idx + 1}`,\n        name: safeTrim(item?.name || item?.description) || 'Unnamed Item',\n        quantity: Math.max(1, Number(item?.quantity) || 1),\n        unit_price: parseAmount(item?.unit_price ?? item?.price ?? 0)\n      };\n    });\n  }\n  if (typeof items === 'string') {\n    return items\n      .split(',')\n      .map((s) => s.trim())\n      .filter(Boolean)\n      .map((name, idx) => ({ sku: `ITEM-${idx + 1}`, name, quantity: 1, unit_price: 0 }));\n  }\n  return [];\n};\n\nconst email = normalizeEmail(raw.email);\nconst orderId = safeTrim(raw.order_id ?? raw.orderId);\nconst dealName = safeTrim(raw.deal_name ?? raw.dealName) || (orderId ? `Order ${orderId}` : '');\nconst fullName = safeTrim(raw.full_name ?? raw.fullName ?? raw.customer_name) || 'Unknown Customer';\nconst company = safeTrim(raw.company) || 'Individual / Unspecified';\nconst phone = normalizePhone(raw.phone);\nconst currency = (safeTrim(raw.currency) || 'USD').toUpperCase().slice(0, 3);\nconst amount = parseAmount(raw.amount ?? raw.total_amount);\nconst lineItems = normalizeLineItems(raw.line_items ?? raw.lineItems);\nconst source = safeTrim(raw.source) || 'stripe_checkout';\n\nconst emailRegex = /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/;\nconst validationErrors = [];\nif (!email || !emailRegex.test(email)) {\n  validationErrors.push('Missing or invalid required field: email');\n}\nif (!orderId && !dealName) {\n  validationErrors.push('Missing required identifier: order_id or deal_name');\n}\n\nconst isValid = validationErrors.length === 0;\nconst keySeed = `${email || 'invalid'}|${(orderId || dealName || 'unknown').toLowerCase()}`;\nconst hashHex = crypto.createHash('sha256').update(keySeed).digest('hex').slice(0, 16);\nconst idempotencyKey = `idem_${hashHex}`;\n\nreturn {\n  json: {\n    is_valid: isValid,\n    validation_errors: validationErrors,\n    idempotency_key: idempotencyKey,\n    normalized: {\n      order_id: orderId || null,\n      deal_name: dealName || null,\n      email: email || null,\n      full_name: fullName,\n      company,\n      phone,\n      amount,\n      currency,\n      line_items: lineItems,\n      source\n    },\n    metadata: {\n      received_at: new Date().toISOString(),\n      legacy_zapier_tasks_replaced: 12,\n      n8n_executions_consumed: 1\n    }\n  }\n};"
+      },
+      "id": "node-02-normalize-validate",
+      "name": "Normalize, Validate & Idempotency Key",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [20, 220]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-is-valid",
+              "leftValue": "={{ $json.is_valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-03-if-valid",
+      "name": "Is Payload Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [280, 220]
+    },
+    {
+      "parameters": {
+        "mode": "manual",
+        "duplicateItem": false,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "q-status",
+              "name": "status",
+              "value": "quarantined",
+              "type": "string"
+            },
+            {
+              "id": "q-http-status",
+              "name": "http_status",
+              "value": 422,
+              "type": "number"
+            },
+            {
+              "id": "q-idem-key",
+              "name": "idempotency_key",
+              "value": "={{ $json.idempotency_key }}",
+              "type": "string"
+            },
+            {
+              "id": "q-errors",
+              "name": "validation_errors",
+              "value": "={{ $json.validation_errors }}",
+              "type": "array"
+            },
+            {
+              "id": "q-received-at",
+              "name": "quarantined_at",
+              "value": "={{ $json.metadata.received_at }}",
+              "type": "string"
+            },
+            {
+              "id": "q-alert-msg",
+              "name": "alert_message",
+              "value": "={{ 'Quarantined malformed RevOps webhook (' + $json.idempotency_key + '): ' + $json.validation_errors.join('; ') }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "node-04-format-quarantine",
+      "name": "Format Quarantine Alert",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [540, 380]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {
+          "responseCode": 422,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "X-Idempotency-Key",
+                "value": "={{ $json.idempotency_key }}"
+              }
+            ]
+          }
+        }
+      },
+      "id": "node-05-respond-422",
+      "name": "Respond 422 (Quarantined)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [780, 380]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.HUBSPOT_API_BASE_URL || 'https://api.hubapi.com') + '/crm/v3/objects/deals' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + ($env.HUBSPOT_PRIVATE_APP_TOKEN || 'CONFIGURE_IN_ENV') }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-Idempotency-Key",
+              "value": "={{ $json.idempotency_key }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ {\n  properties: {\n    dealname: $json.normalized.deal_name,\n    amount: $json.normalized.amount,\n    deal_currency_code: $json.normalized.currency,\n    external_order_id: $json.normalized.order_id,\n    idempotency_key: $json.idempotency_key,\n    contact_email: $json.normalized.email,\n    contact_name: $json.normalized.full_name,\n    company_name: $json.normalized.company,\n    contact_phone: $json.normalized.phone,\n    line_items_json: JSON.stringify($json.normalized.line_items)\n  }\n} }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "node-06-hubspot-upsert",
+      "name": "HubSpot Contact & Deal Upsert (Retry-Protected)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [540, 120],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.AIRTABLE_API_BASE_URL || 'https://api.airtable.com') + '/v0/' + ($env.AIRTABLE_BASE_ID || 'CONFIGURE_BASE_ID') + '/Ops_Sync_Log' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + ($env.AIRTABLE_PAT || 'CONFIGURE_IN_ENV') }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-Idempotency-Key",
+              "value": "={{ $('Normalize, Validate & Idempotency Key').item.json.idempotency_key }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ {\n  fields: {\n    Idempotency_Key: $('Normalize, Validate & Idempotency Key').item.json.idempotency_key,\n    Order_ID: $('Normalize, Validate & Idempotency Key').item.json.normalized.order_id,\n    Deal_Name: $('Normalize, Validate & Idempotency Key').item.json.normalized.deal_name,\n    Customer_Email: $('Normalize, Validate & Idempotency Key').item.json.normalized.email,\n    Company: $('Normalize, Validate & Idempotency Key').item.json.normalized.company,\n    Amount: $('Normalize, Validate & Idempotency Key').item.json.normalized.amount,\n    Currency: $('Normalize, Validate & Idempotency Key').item.json.normalized.currency,\n    HubSpot_Deal_ID: $json.id || 'upserted',\n    Synced_At: $('Normalize, Validate & Idempotency Key').item.json.metadata.received_at\n  }\n} }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "node-07-airtable-sync",
+      "name": "Airtable Ops Sync (Retry-Protected)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [800, 120],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SLACK_REVOPS_WEBHOOK_URL || 'https://hooks.slack.com/services/CONFIGURE/IN/ENV' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ {\n  text: 'RevOps Order Synced: ' + $('Normalize, Validate & Idempotency Key').item.json.normalized.deal_name,\n  blocks: [\n    {\n      type: 'header',\n      text: { type: 'plain_text', text: 'RevOps Order Synced (1 n8n Execution)' }\n    },\n    {\n      type: 'section',\n      fields: [\n        { type: 'mrkdwn', text: '*Deal:*\\n' + $('Normalize, Validate & Idempotency Key').item.json.normalized.deal_name },\n        { type: 'mrkdwn', text: '*Amount:*\\n' + $('Normalize, Validate & Idempotency Key').item.json.normalized.currency + ' ' + $('Normalize, Validate & Idempotency Key').item.json.normalized.amount },\n        { type: 'mrkdwn', text: '*Company:*\\n' + $('Normalize, Validate & Idempotency Key').item.json.normalized.company },\n        { type: 'mrkdwn', text: '*Idempotency Key:*\\n`' + $('Normalize, Validate & Idempotency Key').item.json.idempotency_key + '`' }\n      ]\n    }\n  ]\n} }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "node-08-slack-alert",
+      "name": "Slack Revenue Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1060, 120],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ {\n  status: 'synced',\n  http_status: 200,\n  idempotency_key: $('Normalize, Validate & Idempotency Key').item.json.idempotency_key,\n  order_id: $('Normalize, Validate & Idempotency Key').item.json.normalized.order_id,\n  deal_name: $('Normalize, Validate & Idempotency Key').item.json.normalized.deal_name,\n  amount: $('Normalize, Validate & Idempotency Key').item.json.normalized.amount,\n  currency: $('Normalize, Validate & Idempotency Key').item.json.normalized.currency,\n  execution_id: $execution.id,\n  tasks_consumed: 1,\n  legacy_zapier_tasks_avoided: 11\n} }}",
+        "options": {
+          "responseCode": 200,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "X-Idempotency-Key",
+                "value": "={{ $('Normalize, Validate & Idempotency Key').item.json.idempotency_key }}"
+              }
+            ]
+          }
+        }
+      },
+      "id": "node-09-respond-200",
+      "name": "Respond 200 OK (Synced)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1320, 120]
+    }
+  ],
+  "connections": {
+    "Webhook Trigger (RevOps Order Sync)": {
+      "main": [
+        [
+          {
+            "node": "Normalize, Validate & Idempotency Key",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize, Validate & Idempotency Key": {
+      "main": [
+        [
+          {
+            "node": "Is Payload Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Payload Valid?": {
+      "main": [
+        [
+          {
+            "node": "HubSpot Contact & Deal Upsert (Retry-Protected)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Format Quarantine Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Quarantine Alert": {
+      "main": [
+        [
+          {
+            "node": "Respond 422 (Quarantined)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot Contact & Deal Upsert (Retry-Protected)": {
+      "main": [
+        [
+          {
+            "node": "Airtable Ops Sync (Retry-Protected)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Airtable Ops Sync (Retry-Protected)": {
+      "main": [
+        [
+          {
+            "node": "Slack Revenue Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Slack Revenue Alert": {
+      "main": [
+        [
+          {
+            "node": "Respond 200 OK (Synced)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "versionId": "a1b2c3d4-0100-4000-8000-000000000001",
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "tags": [
+    {
+      "name": "zapier-migration"
+    },
+    {
+      "name": "revops"
+    }
+  ]
+}

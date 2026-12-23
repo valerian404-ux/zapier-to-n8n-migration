@@ -1,0 +1,14 @@
+{
+  "name": "zapier-to-n8n-migration",
+  "version": "1.0.0",
+  "description": "Migrating a 12-step Zapier RevOps workflow to self-hosted n8n with a parity test harness, ROI calculator, Docker stack, and cutover runbook",
+  "type": "module",
+  "main": "src/index.ts",
+  "scripts": {
+    "test": "node --test tests/migration.test.ts",
+    "demo": "node scripts/run-parity-demo.ts"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
